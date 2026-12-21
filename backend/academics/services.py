@@ -43,14 +43,29 @@ class DomainError(Exception):
 
 
 # ------------------------------------------------------------------ settings ----------
-DEFAULT_SETTINGS = {                       # used when the SystemSetting row is missing
+DEFAULT_SETTINGS = {
     "max_courses_per_semester": 6,
+    "overload_max_courses": 7,
     "seventh_course_min_cgpa": Decimal("3.00"),      # PLACEHOLDER - ask the faculty
     "summer_max_credits": 9,                          # PLACEHOLDER
     "graduation_min_cgpa": Decimal("2.00"),
     "probation_cgpa": Decimal("2.00"),
+    "probation_max_credits": 12,
     "new_student_max_credits": 18,                    # PLACEHOLDER (no CGPA yet)
+    "senior_graduation_max_credits": 21,              # PLACEHOLDER - ask the faculty
+    "senior_min_level": 4,
+    "two_credit_overload_cap": 20,                    # PLACEHOLDER - ask the faculty
+    "light_course_credits": 2,
+    "standard_course_credits": 3,
+    "graduation_benchmark_terms": 8,
+    "level_slack_hours": 0,                           # PLACEHOLDER - ask the faculty
+    "simulated_pass_gpa": Decimal("2.50"),            # PLACEHOLDER
+    "max_simulation_terms": 16,
 }
+
+# Fallback dicts when LevelThreshold
+DEFAULT_LEVEL_THRESHOLDS = {"1": 0, "2": 36, "3": 72, "4": 108}
+DEFAULT_ELECTIVE_HOURS = {"general": 6, "faculty": 9, "department": 21}
 
 
 def get_setting(key):
@@ -217,7 +232,8 @@ def can_register(student, offering, *, admin_override=False):
         reasons.append("semester_closed")
     if not admin_override and timezone.now() > sem.registration_deadline:
         reasons.append("registration_deadline_passed")
-    if not course.is_active or course.id not in plan_course_ids(student):
+    plan_ids = plan_course_ids(student)
+    if not course.is_active or course.id not in plan_ids:
         reasons.append("outside_plan")
     counted = counted_attempts(student)
     passed = {cid for cid, e in counted.items() if e.status == E.COMPLETED}
@@ -227,6 +243,9 @@ def can_register(student, offering, *, admin_override=False):
         reasons.append("already_registered")
     if student.academic_level < course.min_level:
         reasons.append("level_too_low")
+    earned_hours = sum(counted[cid].offering.course.credit_hours for cid in passed if cid in plan_ids)
+    if earned_hours < course.min_earned_hours:
+        reasons.append("insufficient_hours")
     groups = {}
     for link in course.prerequisite_links.all():
         groups.setdefault(link.group, set()).add(link.prerequisite_id)
