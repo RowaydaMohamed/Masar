@@ -192,7 +192,7 @@ class Course(models.Model):
     # (their role lives on DepartmentCourse, per department).
     requirement_type = models.CharField(max_length=12, choices=Type.choices, null=True, blank=True)
     min_level = models.PositiveSmallIntegerField(default=1)
-    min_earned_hours = models.PositiveSmallIntegerField(default=8)
+    min_earned_hours = models.PositiveSmallIntegerField(default=0)
     typical_term = models.CharField(max_length=6, choices=Term.choices, default=Term.BOTH)
     is_active = models.BooleanField(default=True)                  # retire, never delete
 
