@@ -2,23 +2,14 @@ from decimal import Decimal
 from django.utils import timezone
 from academics.models import (
     Course, Enrollment, LevelThreshold, Semester, CourseOffering,
-    SystemSetting, DepartmentCourse, StudentCoursePreference
+    DepartmentCourse, StudentCoursePreference
 )
 
 E = Enrollment.Status
 
 def get_setting(key):
-    DEFAULT_SETTINGS = {
-        "max_courses_per_semester": 6,
-        "seventh_course_min_cgpa": Decimal("3.00"),
-        "summer_max_credits": 9,
-        "graduation_min_cgpa": Decimal("2.00"),
-        "probation_cgpa": Decimal("2.00"),
-        "new_student_max_credits": 18,
-    }
-    default = DEFAULT_SETTINGS[key]
-    row = SystemSetting.objects.filter(key=key).first()
-    return type(default)(row.value) if row else default
+    from academics.services import get_setting as _get_setting
+    return _get_setting(key)
 
 def counted_attempts(student, up_to=None):
     """بيجيب آخر محاولة مسجلة للطالب (منتهية أو راسبة) لكل مادة وكدا."""
