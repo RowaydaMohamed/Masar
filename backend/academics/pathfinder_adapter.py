@@ -2,7 +2,8 @@
 academics/pathfinder_adapter.py
 
 Imperative Django adapter connecting the database to the pure-Python pathfinder engine,
-enforcing Dual-Run evaluation and the Stability Gate on SavedGraduationPlan.
+computing the plan and baseline in a single engine run and enforcing the Stability Gate
+on SavedGraduationPlan.
 """
 from django.db import transaction
 
@@ -52,7 +53,11 @@ def is_course_compulsory_for_student(student, course: Course) -> bool:
 
 def build_pathfinder_inputs(student) -> dict:
     """Builds the plain-dictionary input schema required by calculate_slack_cpm_path."""
-    from academics.services import get_setting
+    from academics.services import (
+        DEFAULT_ELECTIVE_HOURS,
+        DEFAULT_LEVEL_THRESHOLDS,
+        get_setting,
+    )
 
     current_sem = Semester.objects.filter(is_current=True).first()
     plan = student_plan(student)
@@ -63,6 +68,11 @@ def build_pathfinder_inputs(student) -> dict:
     passed_cids = {cid for cid, e in attempts.items() if e.status == E.COMPLETED}
     passed_codes = sorted(
         e.offering.course.code for e in attempts.values() if e.status == E.COMPLETED
+    )
+    earned_hours = sum(
+        plan[cid]["course"].credit_hours
+        for cid in passed_cids
+        if cid in plan
     )
 
     in_progress_qs = Enrollment.objects.none()
@@ -87,9 +97,7 @@ def build_pathfinder_inputs(student) -> dict:
     thresholds = {
         str(lt.level): lt.min_earned_hours
         for lt in LevelThreshold.objects.all()
-    }
-    if not thresholds:
-        thresholds = {"1": 0, "2": 36, "3": 72, "4": 108}
+    } or dict(DEFAULT_LEVEL_THRESHOLDS)
 
     # Seventh-course eligibility based on CGPA setting
     seventh_min = get_setting("seventh_course_min_cgpa")
@@ -103,14 +111,16 @@ def build_pathfinder_inputs(student) -> dict:
         start_year = student.admission_semester.academic_year
         start_term = student.admission_semester.term
 
-    completed_terms_count = (
+    completed_terms_qs = (
         StudentSemesterRecord.objects.filter(student=student)
         .exclude(semester__term=Semester.Term.SUMMER)
-        .count()
     )
+    if current_sem and in_progress_codes:
+        completed_terms_qs = completed_terms_qs.exclude(semester=current_sem)
+    completed_terms_count = completed_terms_qs.count()
 
     # Elective credit-hour requirements & remaining hours
-    elective_required = {"general": 6, "faculty": 9, "department": 21}
+    elective_required = dict(DEFAULT_ELECTIVE_HOURS)
     for req in DegreeRequirement.objects.filter(type=DegreeRequirement.Type.ELECTIVE):
         if req.scope in ("general", "faculty") and req.department_id is None:
             elective_required[req.scope] = req.required_hours
@@ -129,6 +139,8 @@ def build_pathfinder_inputs(student) -> dict:
         grp: max(0, elective_required[grp] - elective_earned[grp])
         for grp in ("general", "faculty", "department")
     }
+    if not student.department_id:
+        elective_hours_remaining["department"] = 0
 
     # Student preferences (Want / Avoid; guard against Avoid on compulsory courses)
     want_codes = []
@@ -138,7 +150,8 @@ def build_pathfinder_inputs(student) -> dict:
         if pref.kind == StudentCoursePreference.Kind.WANT:
             want_codes.append(pref.course.code)
         elif pref.kind == StudentCoursePreference.Kind.AVOID:
-            if not is_course_compulsory_for_student(student, pref.course):
+            info = plan.get(pref.course_id)
+            if not (info and info["type"] == "compulsory"):
                 avoid_codes.append(pref.course.code)
 
     # Prefetch prerequisite links for all courses in the student's plan
@@ -168,21 +181,45 @@ def build_pathfinder_inputs(student) -> dict:
             "requirement_group": info["group"],
             "requirement_type": info["type"],
             "prerequisite_groups": prereq_groups,
+            "is_active": course.is_active,
         })
+
+    prob_cgpa = get_setting("probation_cgpa")
+    if student_cgpa is not None and student_cgpa < prob_cgpa:
+        normal_credit_cap = _regular_credit_cap(student, prob_cgpa)
+        probation_credit_cap = _regular_credit_cap(student, student_cgpa)
+    else:
+        normal_credit_cap = _regular_credit_cap(student, student_cgpa)
+        probation_credit_cap = int(get_setting("probation_max_credits"))
 
     return {
         "student": {
             "academic_level": student.academic_level,
             "cgpa": float(student_cgpa) if student_cgpa is not None else None,
+            "earned_hours": earned_hours,
             "has_department": bool(student.department_id),
+            "department": student.department.code if student.department else None,
             "can_take_7th_course": can_take_7th,
+            # FUTURE: populate from Student.max_credits_override once added to models.py
+            "max_credits_per_term": None,
         },
         "settings": {
             "max_courses_per_semester": int(get_setting("max_courses_per_semester")),
-            "default_credit_cap": _regular_credit_cap(student, student_cgpa),
+            "overload_max_courses": int(get_setting("overload_max_courses")),
+            "default_credit_cap": normal_credit_cap,
+            "probation_gpa_threshold": float(prob_cgpa),
+            "probation_max_credits": probation_credit_cap,
+            "senior_graduation_max_credits": int(get_setting("senior_graduation_max_credits")),
+            "senior_min_level": int(get_setting("senior_min_level")),
+            "two_credit_overload_cap": int(get_setting("two_credit_overload_cap")),
+            "light_course_credits": int(get_setting("light_course_credits")),
+            "standard_course_credits": int(get_setting("standard_course_credits")),
             "summer_max_credits": int(get_setting("summer_max_credits")),
-            "graduation_benchmark_terms": 8,
+            "graduation_benchmark_terms": int(get_setting("graduation_benchmark_terms")),
             "level_thresholds": thresholds,
+            "level_slack_hours": int(get_setting("level_slack_hours")),
+            "simulated_pass_gpa": float(get_setting("simulated_pass_gpa")),
+            "max_simulation_terms": int(get_setting("max_simulation_terms")),
         },
         "starting_term": {
             "academic_year": start_year,
@@ -196,7 +233,14 @@ def build_pathfinder_inputs(student) -> dict:
         "preferences": {
             "want": sorted(want_codes),
             "avoid": sorted(avoid_codes),
+            # FUTURE: populate from Student.preferred_department once added to models.py
+            "want_department": None,
         },
+        # FUTURE: populate from STANDARD_PLAN once added to bylaw_data.py
+        "standard_plan": None,
+        # FUTURE: populate from What-If simulation request payload in tree_views.py
+        "chosen_codes": [],
+        "strict_chosen": False,
         "courses": courses_payload,
     }
 
@@ -217,6 +261,13 @@ def _is_saved_plan_valid(saved_plan: SavedGraduationPlan, inputs: dict, preferre
 
     new_grad_term = preferred_result.get("projected_graduation_term", "")
     if not saved_plan.projected_graduation_term or saved_plan.projected_graduation_term != new_grad_term:
+        return False
+
+    if (
+        len(old_semesters) != len(new_semesters)
+        or old_semesters[0].get("label") != new_semesters[0].get("label")
+        or old_semesters[0].get("credit_cap") != new_semesters[0].get("credit_cap")
+    ):
         return False
 
     catalog = {c["code"]: c for c in inputs.get("courses", [])}
@@ -270,22 +321,11 @@ def _is_saved_plan_valid(saved_plan: SavedGraduationPlan, inputs: dict, preferre
 @transaction.atomic
 def recalculate_student_plan(student) -> SavedGraduationPlan:
     """
-    Runs Dual-Run evaluation (Baseline vs Preferred), applies the Stability Gate,
-    and persists the updated plan in SavedGraduationPlan with is_stale=False.
+    Runs single-pass pathfinder evaluation (projected plan + baseline), applies the
+    Stability Gate, and persists the updated plan in SavedGraduationPlan with is_stale=False.
     """
     inputs_preferred = build_pathfinder_inputs(student)
-    inputs_baseline = {
-        **inputs_preferred,
-        "preferences": {"want": [], "avoid": []},
-    }
-
-    baseline_result = calculate_slack_cpm_path(inputs_baseline)
     preferred_result = calculate_slack_cpm_path(inputs_preferred)
-
-    # Ensure baseline_semesters reflects the baseline run
-    preferred_result["baseline_semesters"] = baseline_result.get(
-        "baseline_semesters", baseline_result.get("estimated_semesters", 0)
-    )
 
     saved_plan, _ = SavedGraduationPlan.objects.select_for_update().get_or_create(
         student=student,
