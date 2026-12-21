@@ -92,6 +92,7 @@ DEPT_COURSE_NAMES = {
     "AI496": "Selected Topics in Artificial Intelligence",
 }
 PROJECT_CODES = {"CS498", "IT498", "IS498", "AI498"}      # 6 credits each
+PROJECT_MIN_EARNED_HOURS = 102
 
 # ---- Semester mapping (based on 2025/2026 Spring exam schedule) -----------------------
 SPRING_COURSES = {
@@ -195,7 +196,7 @@ def all_courses():
 
     for code, d in c.items():
         d["min_level"] = 4 if code in fourth_year_courses else 1
-        d["min_earned_hours"] = 0
+        d["min_earned_hours"] = PROJECT_MIN_EARNED_HOURS if code in PROJECT_CODES else 0
 
         # Inferred from the 2025/2026 Spring exam schedule:
         # courses listed there are Spring; other courses are assumed Fall.
